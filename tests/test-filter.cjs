@@ -551,13 +551,98 @@ async function run() {
   await page.screenshot({ path: path.resolve(__dirname, '../tmp/screenshot_v4_app_switching_passed.png') });
   console.log('📸 Đã lưu screenshot: tmp/screenshot_v4_app_switching_passed.png');
 
+  console.log('\n--- TEST CASE 10: Đồng bộ trạng thái Unread/Bold (Griffel CSS & live MutationObserver) ---');
+  // 1. Giả lập CSS Fluent UI v9 / Griffel: button có font-weight 600 mặc định, StyledText bình thường 400, unread class 600/700
+  await page.evaluate(() => {
+    const style = document.createElement('style');
+    style.id = 'mock-griffel-unread-styles';
+    style.textContent = `
+      :root { --fontWeightBold: 700; --fontWeightSemibold: 600; }
+      [data-testid="team-name"].fui-Button { font-weight: 600; }
+      [data-testid="team-name"] .fui-StyledText:not(.citd-card-title-box) { font-weight: 400; }
+      [data-testid="team-name"] .fui-StyledText.grif-bold-unread { font-weight: var(--fontWeightBold); }
+      [data-testid="team-name"] .fui-StyledText.grif-semi-unread { font-weight: var(--fontWeightSemibold); }
+    `;
+    document.head.appendChild(style);
+
+    // Kích hoạt unread trên CS311 chỉ bằng cách thêm Griffel class (không thêm node DOM, không inline style)
+    const cs311Card = Array.from(document.querySelectorAll('[role="group"][data-tid$="-team-card"]'))
+      .find(c => c.dataset.citdOriginalTitle?.includes('CS311'));
+    const origSpan = cs311Card?.querySelector('[data-testid="team-name"] .fui-StyledText:not(.citd-card-title-box)');
+    if (origSpan) origSpan.classList.add('grif-bold-unread');
+  });
+
+  await page.waitForTimeout(350);
+
+  const unreadLiveState = await page.evaluate(() => {
+    const cards = Array.from(document.querySelectorAll('[data-tid="ClassTeamsSection-panel"] [role="group"]'));
+    return cards.map(c => {
+      const code = c.querySelector('.citd-card-code-pill')?.textContent.trim();
+      const subj = c.querySelector('.citd-card-subject-title');
+      return {
+        code,
+        hasUnreadClass: subj?.classList.contains('citd-unread') || false,
+        fontWeight: subj ? window.getComputedStyle(subj).fontWeight : null
+      };
+    });
+  });
+
+  console.log('Trạng thái Unread sau khi thêm Griffel bold class vào CS311:', unreadLiveState);
+  const cs311Unread = unreadLiveState.find(c => c.code?.startsWith('CS311'));
+  const ce340Read = unreadLiveState.find(c => c.code?.startsWith('CE340'));
+  if (!cs311Unread?.hasUnreadClass || cs311Unread.fontWeight !== '700') {
+    throw new Error(`❌ CS311 phải tự động in đậm (citd-unread, font-weight 700) khi Teams gắn Griffel bold class! Thực tế: ${JSON.stringify(cs311Unread)}`);
+  }
+  if (ce340Read?.hasUnreadClass || ce340Read?.fontWeight !== '400') {
+    throw new Error(`❌ Thẻ đã đọc (CE340) không được bị false-positive in đậm từ button.fui-Button! Thực tế: ${JSON.stringify(ce340Read)}`);
+  }
+  console.log('✅ Griffel bold class trên span gốc kích hoạt tự động in đậm CS311 (font-weight: 700), thẻ đã đọc giữ nguyên 400.');
+
+  // 2. Giả lập đánh dấu đã đọc (gỡ class) trên CS311 và unread semibold (600) trên CE340
+  await page.evaluate(() => {
+    const cards = Array.from(document.querySelectorAll('[role="group"][data-tid$="-team-card"]'));
+    const cs311Orig = cards.find(c => c.dataset.citdOriginalTitle?.includes('CS311'))
+      ?.querySelector('[data-testid="team-name"] .fui-StyledText:not(.citd-card-title-box)');
+    if (cs311Orig) cs311Orig.classList.remove('grif-bold-unread');
+
+    const ce340Orig = cards.find(c => c.dataset.citdOriginalTitle?.includes('CE340'))
+      ?.querySelector('[data-testid="team-name"] .fui-StyledText:not(.citd-card-title-box)');
+    if (ce340Orig) ce340Orig.classList.add('grif-semi-unread');
+  });
+
+  await page.waitForTimeout(350);
+
+  const readSyncState = await page.evaluate(() => {
+    const cards = Array.from(document.querySelectorAll('[data-tid="ClassTeamsSection-panel"] [role="group"]'));
+    return cards.map(c => {
+      const code = c.querySelector('.citd-card-code-pill')?.textContent.trim();
+      const subj = c.querySelector('.citd-card-subject-title');
+      return {
+        code,
+        hasUnreadClass: subj?.classList.contains('citd-unread') || false,
+        fontWeight: subj ? window.getComputedStyle(subj).fontWeight : null
+      };
+    });
+  });
+
+  console.log('Trạng thái sau khi CS311 đã đọc & CE340 có tin mới (semibold 600):', readSyncState);
+  const cs311AfterRead = readSyncState.find(c => c.code?.startsWith('CS311'));
+  const ce340Unread = readSyncState.find(c => c.code?.startsWith('CE340'));
+  if (cs311AfterRead?.hasUnreadClass || cs311AfterRead?.fontWeight !== '400') {
+    throw new Error(`❌ CS311 sau khi đọc phải bỏ in đậm về 400! Thực tế: ${JSON.stringify(cs311AfterRead)}`);
+  }
+  if (!ce340Unread?.hasUnreadClass || ce340Unread?.fontWeight !== '700') {
+    throw new Error(`❌ CE340 với semibold (600) phải được in đậm thành 700! Thực tế: ${JSON.stringify(ce340Unread)}`);
+  }
+  console.log('✅ Đồng bộ real-time 2 chiều (chưa đọc -> in đậm, đã đọc -> bình thường) hoạt động chính xác!');
+
   console.log('\n--- KIỂM TRA CONSOLE ERRORS ---');
   if (consoleErrors.length > 0) {
     throw new Error(`❌ Phát hiện ${consoleErrors.length} lỗi trong console từ userscript:\n${consoleErrors.join('\n')}`);
   }
   console.log('✅ Console hoàn toàn sạch bóng, 0 lỗi từ userscript!');
 
-  console.log('\n🎉 TẤT CẢ 9 TEST CASES ĐỀU PASS 100%!');
+  console.log('\n🎉 TẤT CẢ 10 TEST CASES ĐỀU PASS 100%!');
   await browser.close();
 }
 

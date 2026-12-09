@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Hide & Sort Courses - Microsoft Teams (UIT CITD)
 // @namespace    Violentmonkey Scripts
-// @version      1.2
+// @version      1.3
 // @description  Lọc và sắp xếp môn học Microsoft Teams theo học kỳ HK1 - HK5 và ALL, theo thứ tự thời khóa biểu (Tối ưu cho Teams Web)
 // @author       Dang Chi Thanh
 // @match        https://teams.cloud.microsoft/*
@@ -252,6 +252,72 @@
         return 'ClassTeamsSection';
     }
 
+    function isElementBold(el) {
+        if (!el) return false;
+        const inlineWeight = el.style?.fontWeight;
+        if (inlineWeight === 'bold' || inlineWeight === 'bolder' || parseFloat(inlineWeight) >= 600) {
+            return true;
+        }
+        const computedWeight = window.getComputedStyle(el).fontWeight;
+        if (computedWeight === 'bold' || computedWeight === 'bolder') {
+            return true;
+        }
+        const numeric = parseFloat(computedWeight);
+        return !Number.isNaN(numeric) && numeric >= 600;
+    }
+
+    function isCardUnread(card, nameBtn, origTextSpan) {
+        if (card.classList.contains('fui-Card--unread') ||
+            card.getAttribute('data-unread') === 'true' ||
+            nameBtn.getAttribute('data-unread') === 'true') {
+            return true;
+        }
+
+        const rawTitleLower = (card.dataset.citdOriginalTitle || '').toLowerCase();
+        const hasUnreadInTitle = /\bunread\b|chưa đọc/i.test(rawTitleLower);
+        if (!hasUnreadInTitle) {
+            const cardAria = card.getAttribute('aria-label') || '';
+            const btnAria = nameBtn.getAttribute('aria-label') || '';
+            if (/\bunread\b|chưa đọc/i.test(cardAria) || /\bunread\b|chưa đọc/i.test(btnAria)) {
+                return true;
+            }
+        }
+
+        if (card.querySelector('[data-unread="true"], [data-tid*="unread" i]:not([class*="citd-"]), [data-testid*="unread" i]:not([class*="citd-"])')) {
+            return true;
+        }
+
+        if (origTextSpan) {
+            if (origTextSpan.classList.contains('fui-StyledText--bold') || isElementBold(origTextSpan)) {
+                return true;
+            }
+            const innerNodes = origTextSpan.querySelectorAll('*');
+            for (let i = 0; i < innerNodes.length; i++) {
+                if (isElementBold(innerNodes[i])) {
+                    return true;
+                }
+            }
+        } else if (isElementBold(nameBtn)) {
+            return true;
+        }
+
+        const children = nameBtn.children;
+        for (let i = 0; i < children.length; i++) {
+            const child = children[i];
+            if (child === origTextSpan || child.classList.contains('citd-card-title-box')) continue;
+            if (isElementBold(child)) return true;
+        }
+
+        return false;
+    }
+
+    function findOrigTextSpan(nameBtn) {
+        if (!nameBtn) return null;
+        return nameBtn.querySelector('.fui-StyledText:not(.citd-card-title-box), .fui-Text:not(.citd-card-title-box)') ||
+               Array.from(nameBtn.children).find(el => !el.classList.contains('citd-card-title-box') && el.textContent.trim().length > 0) ||
+               null;
+    }
+
     function formatCourseCard(card, titleText) {
         const titleInfo = parseCourseTitle(titleText);
         if (!titleInfo || !titleInfo.code) return;
@@ -271,17 +337,10 @@
         }
 
         // Tìm span chữ gốc do React render (KHÔNG GỌI removeChild ĐỂ TRÁNH CRASH REACT FIBER!)
-        const origTextSpan = nameBtn.querySelector('.fui-StyledText:not(.citd-card-title-box)');
-        let isUnread = false;
-        if (origTextSpan) {
-            // Kiểm tra trạng thái unread nhanh, không gọi getComputedStyle để tránh Layout Thrashing
-            if (origTextSpan.classList.contains('fui-StyledText--bold') ||
-                origTextSpan.style.fontWeight === '600' ||
-                origTextSpan.style.fontWeight === 'bold' ||
-                card.classList.contains('fui-Card--unread') ||
-                card.getAttribute('data-unread') === 'true') {
-                isUnread = true;
-            }
+        const origTextSpan = findOrigTextSpan(nameBtn);
+        // Đọc trạng thái unread (bao gồm Griffel CSS class font-weight) trước khi ẩn span gốc
+        const isUnread = isCardUnread(card, nameBtn, origTextSpan);
+        if (origTextSpan && origTextSpan.style.display !== 'none') {
             origTextSpan.style.display = 'none';
         }
 
@@ -319,11 +378,16 @@
         } else {
             const subjectEl = titleBox.querySelector('.citd-card-subject-title');
             if (subjectEl) {
-                if (isUnread) subjectEl.classList.add('citd-unread');
-                else subjectEl.classList.remove('citd-unread');
+                if (isUnread && !subjectEl.classList.contains('citd-unread')) {
+                    subjectEl.classList.add('citd-unread');
+                } else if (!isUnread && subjectEl.classList.contains('citd-unread')) {
+                    subjectEl.classList.remove('citd-unread');
+                }
             }
         }
-        titleBox.style.display = 'flex';
+        if (titleBox.style.display !== 'flex') {
+            titleBox.style.display = 'flex';
+        }
 
         // 2. Định dạng Giảng viên: Nằm ở Footer bên phải, tự động ẩn khi có nút 'Join now' đang họp
         if (titleInfo.teacher) {
@@ -355,7 +419,7 @@
 
         const nameBtn = card.querySelector('[data-testid="team-name"]');
         if (nameBtn) {
-            const origTextSpan = nameBtn.querySelector('.fui-StyledText:not(.citd-card-title-box)');
+            const origTextSpan = findOrigTextSpan(nameBtn);
             if (origTextSpan) {
                 origTextSpan.style.display = '';
             }
@@ -549,7 +613,7 @@
             }
             /* Chỉ in đậm khi MS Teams đánh dấu môn có cập nhật mới (unread activity) */
             .citd-card-subject-title.citd-unread {
-                font-weight: 600 !important;
+                font-weight: 700 !important;
             }
             .citd-card-teacher-badge {
                 font-size: 11px !important;
@@ -802,7 +866,61 @@
 
     let isProcessing = false;
     let isInternalUpdating = false;
+    let pendingReprocess = false;
     let debounceTimer = null;
+    let observedGridView = null;
+    let observedAppSlot = null;
+    let gridObserver = null;
+    let slotObserver = null;
+
+    function isUserScriptNode(el) {
+        if (!el || el.nodeType !== 1) return false;
+        if (el.id === 'citd-teams-switcher' || el.closest?.('#citd-teams-switcher')) {
+            return true;
+        }
+        return Boolean(
+            el.matches?.('.citd-card-title-box, .citd-card-code-pill, .citd-card-subject-title, .citd-card-teacher-badge, .citd-avatar-subject-code') ||
+            el.closest?.('.citd-card-title-box, .citd-card-teacher-badge')
+        );
+    }
+
+    function ensureGridObservers(gridView) {
+        if (!gridView) return;
+
+        if (observedGridView !== gridView) {
+            if (gridObserver) gridObserver.disconnect();
+            observedGridView = gridView;
+            gridObserver = new MutationObserver((mutations) => {
+                if (isInternalUpdating) return;
+                for (let i = 0; i < mutations.length; i++) {
+                    const el = mutations[i].target;
+                    if (!el || el.nodeType !== 1 || isUserScriptNode(el)) continue;
+                    triggerProcess();
+                    break;
+                }
+            });
+            gridObserver.observe(gridView, {
+                childList: true,
+                subtree: true,
+                attributes: true,
+                attributeFilter: ['class', 'style', 'aria-label', 'data-unread', 'hidden']
+            });
+        }
+
+        const appSlot = gridView.closest('[data-app-name="schoolteams"]');
+        if (appSlot && appSlot !== gridView && appSlot !== document.body && observedAppSlot !== appSlot) {
+            if (slotObserver) slotObserver.disconnect();
+            observedAppSlot = appSlot;
+            slotObserver = new MutationObserver(() => {
+                if (isInternalUpdating) return;
+                triggerProcess();
+            });
+            slotObserver.observe(appSlot, {
+                attributes: true,
+                attributeFilter: ['class', 'style', 'hidden']
+            });
+        }
+    }
 
     function processTeams() {
         if (isInternalUpdating) return;
@@ -831,6 +949,7 @@
             const gridView = document.querySelector('[data-tid="teams-grid-view"]');
             if (!gridView) return;
 
+            ensureGridObservers(gridView);
             renderSwitcher(gridView);
 
             // Lấy tất cả các thẻ môn học
@@ -895,9 +1014,9 @@
                 let titleText = card.dataset.citdOriginalTitle;
                 if (!titleText) {
                     const nameBtn = card.querySelector('[data-testid="team-name"]');
-                    const styledText = nameBtn ? nameBtn.querySelector('.fui-StyledText') : null;
+                    const styledText = findOrigTextSpan(nameBtn);
                     const rawAria = nameBtn?.getAttribute('aria-label') || card.getAttribute('aria-label') || '';
-                    titleText = rawAria || (styledText ? styledText.textContent : '') || (nameBtn ? nameBtn.textContent : '') || '';
+                    titleText = (styledText ? styledText.textContent : '') || rawAria || (nameBtn ? nameBtn.textContent : '') || '';
                     if (titleText) card.dataset.citdOriginalTitle = titleText;
                 }
 
@@ -1040,10 +1159,11 @@
                 }
             }
         } finally {
-            // Giải phóng cờ mutex sau 60ms để ngăn observer bắt lại các thay đổi do chính script tạo
-            setTimeout(() => {
-                isInternalUpdating = false;
-            }, 60);
+            // Xả toàn bộ mutation record nội bộ trước khi nhả mutex để tránh tự kích hoạt lại mà không bỏ sót thay đổi thật từ Teams
+            observer.takeRecords();
+            if (gridObserver) gridObserver.takeRecords();
+            if (slotObserver) slotObserver.takeRecords();
+            isInternalUpdating = false;
         }
     }
 
@@ -1051,20 +1171,29 @@
     // 8. DEBOUNCED OBSERVER THEO DÕI DOM SPA TEAMS
     // =========================================================================
     function triggerProcess() {
-        if (isProcessing || isInternalUpdating) return;
+        if (isProcessing || isInternalUpdating) {
+            pendingReprocess = true;
+            return;
+        }
         if (debounceTimer) clearTimeout(debounceTimer);
 
         debounceTimer = setTimeout(() => {
-            if (isInternalUpdating) return;
+            if (isProcessing || isInternalUpdating) {
+                pendingReprocess = true;
+                return;
+            }
             isProcessing = true;
+            pendingReprocess = false;
             try {
                 processTeams();
             } catch (err) {
                 console.error('[CITD Teams Filter] Error during processing:', err && (err.stack || err.message) ? (err.stack || err.message) : err);
             } finally {
-                setTimeout(() => {
-                    isProcessing = false;
-                }, 80);
+                isProcessing = false;
+                if (pendingReprocess) {
+                    pendingReprocess = false;
+                    triggerProcess();
+                }
             }
         }, 150);
     }
@@ -1076,18 +1205,7 @@
         for (let i = 0; i < mutations.length; i++) {
             const m = mutations[i];
             const el = m.target;
-            if (!el || el.nodeType !== 1) continue;
-
-            // Bỏ qua các thành phần do chính userscript tạo ra
-            if (el.id === 'citd-teams-switcher' || el.closest?.('#citd-teams-switcher')) {
-                continue;
-            }
-
-            // Bỏ qua các mutation trên các thẻ do userscript tạo
-            if (el.matches?.('.citd-card-title-box, .citd-card-code-pill, .citd-card-subject-title, .citd-card-teacher-badge, .citd-avatar-subject-code') ||
-                el.closest?.('.citd-card-title-box, .citd-card-teacher-badge')) {
-                continue;
-            }
+            if (!el || el.nodeType !== 1 || isUserScriptNode(el)) continue;
 
             // Chỉ kích hoạt khi có thay đổi liên quan đến lưới môn học, App Bar hoặc khi lưới đã mount nhưng chưa gắn switcher
             if (
@@ -1105,7 +1223,7 @@
         }
     });
 
-    // Chỉ theo dõi childList trên DOM để phát hiện component mount/unmount, không theo dõi attributes trên toàn body (tiết kiệm CPU)
+    // Theo dõi childList trên document.body để phát hiện SPA mount/unmount; thuộc tính bên trong lưới được gridObserver theo dõi riêng
     observer.observe(document.body, {
         childList: true,
         subtree: true
@@ -1131,13 +1249,21 @@
         const appBtn = e.target.closest?.('[role="navigation"][aria-label="Apps"] button, [aria-label="Apps"] button');
         if (appBtn) {
             setTimeout(() => {
-                const isTeams = updateAppVisibility();
-                if (isTeams) {
-                    triggerProcess();
-                }
+                updateAppVisibility();
+                triggerProcess();
             }, 30);
         }
     }, true);
+
+    // Đồng bộ lại trạng thái unread khi người dùng quay lại tab/cửa sổ Teams
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) {
+            triggerProcess();
+        }
+    });
+    window.addEventListener('focus', () => {
+        triggerProcess();
+    });
 
     // Khởi chạy ban đầu
     triggerProcess();
