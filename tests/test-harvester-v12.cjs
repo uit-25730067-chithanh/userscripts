@@ -150,7 +150,7 @@ async function runTest() {
     };
   });
   console.log('✅ [6] Exposed API checks:', apiCheck);
-  if (apiCheck.version !== '1.5.0') throw new Error(`Expected version 1.5.0, got ${apiCheck.version}`);
+  if (apiCheck.version !== '1.5.1') throw new Error(`Expected version 1.5.1, got ${apiCheck.version}`);
   if (!apiCheck.hasExtractIdb) throw new Error('extractFromIndexedDB must be exposed');
   if (!apiCheck.hasResetHarvestState) throw new Error('resetHarvestState must be exposed');
 
@@ -267,6 +267,155 @@ async function runTest() {
   console.log('✅ [10b] Spinner cleared -> completed DOM fallback export:', finalExport);
   if (!finalExport || finalExport.count !== 2) {
     throw new Error(`Expected 2 comments exported after spinner cleared, got ${JSON.stringify(finalExport)}`);
+  }
+
+  // 11. Regression: Unmatched DOM mids must NEVER fall back to largest unrelated course in IndexedDB
+  await page.setContent(`
+    <!DOCTYPE html>
+    <html>
+    <head><title>Teams and Channels | CS311.G11.CN2.TTNT - Kỹ thuật lập trình AI | General | Microsoft Teams</title></head>
+    <body>
+      <div data-tid="message-pane-body">
+        <h2 data-tid="channelTitle-text">General</h2>
+        <h3 data-tid="postTitle-text">Buổi 7: Các kỹ thuật truy vấn cơ bản và nâng cao trong RAG</h3>
+        <div data-tid="channel-replies-viewport" style="height: 200px; overflow-y: scroll;">
+          <div data-tid="channel-replies-runway">
+            <div data-tid="channel-replies-pane-message" class="msg">
+              <span id="author-1798335195637">Đặng Văn Thìn</span>
+              <time>10:00 AM</time>
+              <div id="message-body-1798335195637" data-mid="1798335195637" data-tid="message-body">Đợi khoảng 15p nhé</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </body>
+    </html>
+  `);
+  await page.evaluate(() => {
+    const ss009MsgMap = {};
+    for (let i = 0; i < 50; i++) {
+      ss009MsgMap[`ss009_${i}`] = {
+        id: String(1793877789000 + i),
+        originalArrivalTime: 1793877789000 + i * 1000,
+        imDisplayName: 'SS009 Student',
+        creator: 'mri_ss009',
+        content: `<p>SS009 old comment ${i}</p>`,
+        messageType: 'RichText/Html'
+      };
+    }
+    const mockStores = {
+      'replychains-2': [{
+        conversationId: '19:ss009@thread.tacv2',
+        replyChainId: '1793877788898',
+        originalArrivalTime: 1793877788898,
+        messageMap: ss009MsgMap
+      }],
+      'replychains': []
+    };
+    Object.defineProperty(window, 'indexedDB', {
+      configurable: true,
+      value: {
+        databases: async () => [{ name: 'Teams:replychain-manager:mock' }],
+        open: () => {
+          const req = {};
+          setTimeout(() => {
+            req.result = {
+              objectStoreNames: {
+                contains: (name) => Object.prototype.hasOwnProperty.call(mockStores, name)
+              },
+              transaction: (storeName) => ({
+                objectStore: () => ({
+                  getAll: () => {
+                    const gr = {};
+                    setTimeout(() => {
+                      gr.result = mockStores[storeName] || [];
+                      if (gr.onsuccess) gr.onsuccess();
+                    }, 0);
+                    return gr;
+                  }
+                })
+              }),
+              close: () => {}
+            };
+            if (req.onsuccess) req.onsuccess();
+          }, 0);
+          return req;
+        }
+      }
+    });
+    window.__mockIdbStores = mockStores;
+  });
+  await page.evaluate(scriptContent);
+
+  const test11Result = await page.evaluate(async () => {
+    return await window.__teamsCommentsHarvester.extractFromIndexedDB();
+  });
+  console.log('✅ [11] Unmatched CS311 DOM vs SS009 in IDB -> must return null:', test11Result);
+  if (test11Result !== null) {
+    throw new Error(`Expected null (no cross-course leak), got ${JSON.stringify({ count: test11Result.count, id: test11Result.targetRecord?.replyChainId })}`);
+  }
+
+  // Verify exportCSV falls back to CS311 DOM comment and filename (NOT SS009)
+  const test11Export = await page.evaluate(async () => {
+    await window.__teamsCommentsHarvester.exportCSV();
+    return window.__teamsCommentsHarvester.lastExport;
+  });
+  console.log('✅ [11b] Fallback DOM export uses CS311 only:', test11Export);
+  if (!test11Export || test11Export.filename !== 'cs311_buoi_07_comments.csv' || test11Export.count !== 1) {
+    throw new Error(`Expected cs311_buoi_07_comments.csv with 1 DOM comment, got ${JSON.stringify(test11Export)}`);
+  }
+
+  // 12. Regression: Dual-store scan must match CS311 in "replychains" even when "replychains-2" holds larger SS009 chain
+  const test12Result = await page.evaluate(async () => {
+    window.__mockIdbStores['replychains'] = [{
+      conversationId: '19:cs311@thread.tacv2',
+      replyChainId: '1798295281021',
+      originalArrivalTime: 1798295281021,
+      messageMap: {
+        '8:orgid:teacher_1': {
+          id: '1798295281021',
+          originalArrivalTime: 1798295281021,
+          imDisplayName: 'Đặng Văn Thìn',
+          creator: 'mri_teacher',
+          content: '<p>Scheduled a meeting</p>',
+          messageType: 'RichText/Html'
+        },
+        '8:orgid:teacher_2': {
+          id: '1798335195637',
+          originalArrivalTime: 1798335195637,
+          imDisplayName: 'Đặng Văn Thìn',
+          creator: 'mri_teacher',
+          content: '<p>Chắc phải đợi khoảng 15p để các bạn khác vô rồi học nhé</p>',
+          messageType: 'RichText/Html'
+        }
+      }
+    }];
+    const res = await window.__teamsCommentsHarvester.extractFromIndexedDB();
+    return res ? { storeName: res.storeName, count: res.count, overlap: res.overlap, replyChainId: res.targetRecord.replyChainId } : null;
+  });
+  console.log('✅ [12] Dual-store scan matches CS311 in replychains:', test12Result);
+  if (!test12Result || test12Result.storeName !== 'replychains' || test12Result.replyChainId !== '1798295281021' || test12Result.count !== 2) {
+    throw new Error(`Expected replychains match for 1798295281021 (2 rows), got ${JSON.stringify(test12Result)}`);
+  }
+
+  // 13. Regression: DOM without data-mid (only id="message-body-<mid>") still matches; empty DOM returns null
+  const test13Result = await page.evaluate(async () => {
+    const body = document.getElementById('message-body-1798335195637');
+    body.removeAttribute('data-mid');
+    const matchedViaId = await window.__teamsCommentsHarvester.extractFromIndexedDB();
+
+    const runway = document.querySelector('[data-tid="channel-replies-runway"]');
+    while (runway.firstChild) runway.removeChild(runway.firstChild);
+    const emptyDomRes = await window.__teamsCommentsHarvester.extractFromIndexedDB();
+
+    return {
+      matchedId: matchedViaId?.targetRecord?.replyChainId || null,
+      emptyDomRes
+    };
+  });
+  console.log('✅ [13] ID-only DOM mid extraction & empty DOM guard:', test13Result);
+  if (test13Result.matchedId !== '1798295281021' || test13Result.emptyDomRes !== null) {
+    throw new Error(`Unexpected test 13 result: ${JSON.stringify(test13Result)}`);
   }
 
   console.log('🎉 ALL PLAYWRIGHT CHECKS PASSED PERFECTLY!');

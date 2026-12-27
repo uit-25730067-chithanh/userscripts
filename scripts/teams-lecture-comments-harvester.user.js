@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Teams Lecture Comments Harvester
 // @namespace    https://github.com/uit-25730067-chithanh
-// @version      1.5.0
+// @version      1.5.1
 // @description  Compact, zero-click read-only comment & reaction harvester for Microsoft Teams lectures (Dynamic Progress Counter, Instant Hybrid IndexedDB, Exports 9-column CSV)
 // @author       uit-25730067-chithanh
 // @match        https://teams.cloud.microsoft/*
@@ -61,8 +61,10 @@
   let cachedIdbCount = 0;
   let cachedIdbRecord = null;
   let currentActiveThreadKey = null;
+  let activeThreadGeneration = 0;
 
   function resetHarvestState() {
+    activeThreadGeneration++;
     isHarvesting = false;
     if (harvestInterval) {
       clearInterval(harvestInterval);
@@ -825,10 +827,22 @@
     const postTitle = document.querySelector('[data-tid="postTitle-text"]')?.innerText?.trim() || '';
     const postAuthor = document.querySelector('[data-tid="message-header-author"], [data-tid="post-author"]')?.innerText?.trim() || '';
     const channelTitle = document.querySelector('[data-tid="channelTitle-text"]')?.innerText?.trim() || '';
+    const teamTitle = (document.title || '').split('|')[1]?.trim() || '';
     if (postTitle || postAuthor) {
-      return `${channelTitle}|${postTitle}|${postAuthor}`;
+      return `${teamTitle}|${channelTitle}|${postTitle}|${postAuthor}`;
     }
-    return 'active-thread';
+    return teamTitle ? `${teamTitle}|active-thread` : 'active-thread';
+  }
+
+  function refreshIdbCacheForCurrentThread(threadKey) {
+    const gen = activeThreadGeneration;
+    extractFromIndexedDB().then(res => {
+      if (gen !== activeThreadGeneration || threadKey !== currentActiveThreadKey) return;
+      if (res && res.success && res.overlap > 0 && res.count) {
+        cachedIdbCount = res.count;
+        cachedIdbRecord = res.targetRecord;
+      }
+    }).catch(() => {});
   }
 
   let visibilityInterval = setInterval(() => {
@@ -839,22 +853,12 @@
       currentActiveThreadKey = threadKey;
       resetHarvestState();
       container.style.display = 'block';
-      extractFromIndexedDB().then(res => {
-        if (res && res.success && res.count) {
-          cachedIdbCount = res.count;
-          cachedIdbRecord = res.targetRecord;
-        }
-      }).catch(() => {});
+      refreshIdbCacheForCurrentThread(threadKey);
     } else if (shouldShow && container.style.display === 'none') {
       currentActiveThreadKey = threadKey;
       if (!isHarvesting) resetHarvestState();
       container.style.display = 'block';
-      extractFromIndexedDB().then(res => {
-        if (res && res.success && res.count) {
-          cachedIdbCount = res.count;
-          cachedIdbRecord = res.targetRecord;
-        }
-      }).catch(() => {});
+      refreshIdbCacheForCurrentThread(threadKey);
     } else if (!shouldShow && container.style.display !== 'none') {
       container.style.display = 'none';
       currentActiveThreadKey = null;
@@ -867,70 +871,114 @@
   }, 500);
 
   // --- 14. Extract From Teams IndexedDB (Primary Source for Full Reply Chains & Reactions) ---
+  function collectActiveDomMids() {
+    const mids = new Set();
+    const l2Roots = document.querySelectorAll('[data-tid="channel-replies-viewport"], [data-tid="channel-replies-runway"]');
+    const chatRoots = document.querySelectorAll('[data-tid="chat-pane-list"], [data-tid="chat-list"]');
+    const roots = l2Roots.length > 0
+      ? Array.from(l2Roots)
+      : (chatRoots.length > 0 ? Array.from(chatRoots) : [document]);
+
+    for (const root of roots) {
+      root.querySelectorAll('[data-mid]').forEach(el => {
+        const mid = (el.getAttribute('data-mid') || '').trim();
+        if (mid) mids.add(mid);
+      });
+      root.querySelectorAll('[id^="message-body-"], [id^="author-"]').forEach(el => {
+        const m = (el.id || '').match(/\b(\d{12,14})\b/);
+        if (m) mids.add(m[1]);
+      });
+    }
+
+    const rootPost = document.querySelector('[data-tid="l2-root-message"][data-mid]');
+    if (rootPost) {
+      const rm = (rootPost.getAttribute('data-mid') || '').trim();
+      if (rm) mids.add(rm);
+    }
+    return mids;
+  }
+
   async function extractFromIndexedDB() {
+    let db = null;
     try {
       if (typeof indexedDB === 'undefined' || !indexedDB.databases) return null;
+
+      // Anchor strictly to message IDs visible in the active DOM view.
+      // Never query/select an arbitrary cached course when no active message IDs exist.
+      const domMids = collectActiveDomMids();
+      if (domMids.size === 0) return null;
+
       const dbs = await indexedDB.databases();
       const dbInfo = dbs.find(d => d.name && d.name.startsWith('Teams:replychain-manager:'));
       if (!dbInfo) return null;
 
-      const db = await new Promise((resolve, reject) => {
+      db = await new Promise((resolve, reject) => {
         const req = indexedDB.open(dbInfo.name);
         req.onsuccess = () => resolve(req.result);
         req.onerror = () => reject(req.error);
       });
 
-      const records = await new Promise((resolve, reject) => {
-        const tx = db.transaction('replychains-2', 'readonly');
-        const store = tx.objectStore('replychains-2');
-        const getAllReq = store.getAll();
-        getAllReq.onsuccess = () => resolve(getAllReq.result || []);
-        getAllReq.onerror = () => reject(getAllReq.error);
-      });
-      db.close();
-
-      if (!records || records.length === 0) return null;
-
-      // Find dom mids to identify active reply chain
-      const domMidEls = document.querySelectorAll(
-        '[data-tid="channel-replies-viewport"] [data-mid], [data-tid="channel-replies-runway"] [data-mid], [data-tid="channel-replies-pane-message"]'
-      );
-      const domMids = new Set(
-        Array.from(domMidEls.length > 0 ? domMidEls : document.querySelectorAll('[data-mid]'))
-          .map(el => el.getAttribute('data-mid'))
-          .filter(Boolean)
-      );
+      // Teams partitions reply chains across both "replychains-2" and "replychains".
+      const candidateStores = ['replychains-2', 'replychains'].filter(name => db.objectStoreNames.contains(name));
+      if (candidateStores.length === 0) return null;
 
       let targetRecord = null;
+      let targetStoreName = null;
       let maxOverlap = 0;
+      let bestMsgCount = 0;
+      const storeRecordsByName = new Map();
 
-      for (const rec of records) {
-        let overlap = 0;
-        if (domMids.has(rec.replyChainId)) overlap += 50;
-        const mkeys = Object.keys(rec.messageMap || {});
-        for (const k of mkeys) {
-          const msg = rec.messageMap[k];
-          if (domMids.has(k) || (msg && msg.id && domMids.has(msg.id))) {
-            overlap++;
+      for (const storeName of candidateStores) {
+        const records = await new Promise((resolve, reject) => {
+          const tx = db.transaction(storeName, 'readonly');
+          const store = tx.objectStore(storeName);
+          const getAllReq = store.getAll();
+          getAllReq.onsuccess = () => resolve(getAllReq.result || []);
+          getAllReq.onerror = () => reject(getAllReq.error);
+        });
+        storeRecordsByName.set(storeName, records);
+
+        for (const rec of records) {
+          if (!rec) continue;
+          let overlap = 0;
+          if (rec.replyChainId && domMids.has(String(rec.replyChainId))) overlap += 50;
+          const msgMap = rec.messageMap || {};
+          const mkeys = Object.keys(msgMap);
+          for (const k of mkeys) {
+            const msg = msgMap[k];
+            if (domMids.has(k) || (msg && msg.id && domMids.has(String(msg.id)))) {
+              overlap++;
+            }
+          }
+          if (overlap > maxOverlap || (overlap > 0 && overlap === maxOverlap && mkeys.length > bestMsgCount)) {
+            maxOverlap = overlap;
+            bestMsgCount = mkeys.length;
+            targetRecord = rec;
+            targetStoreName = storeName;
           }
         }
-        if (overlap > maxOverlap) {
-          maxOverlap = overlap;
-          targetRecord = rec;
-        }
       }
 
-      if (!targetRecord && records.length > 0) {
-        // Fallback: pick record with largest messageMap
-        targetRecord = records.slice().sort((a, b) => Object.keys(b.messageMap || {}).length - Object.keys(a.messageMap || {}).length)[0];
+      // Hard safety gate: never fall back to an unrelated/largest cached reply chain from another course.
+      if (!targetRecord || maxOverlap === 0 || !targetRecord.messageMap) {
+        return null;
       }
 
-      if (!targetRecord || !targetRecord.messageMap) return null;
-
-      // Infer meeting number for generic posts (e.g. "Post by Teacher Name")
+      // Infer meeting number for generic posts (e.g. "Post by Teacher Name") within the same conversation only
       if (targetRecord.conversationId) {
-        const convRecs = records.filter(r => r.conversationId === targetRecord.conversationId && Object.keys(r.messageMap || {}).length > 20);
-        convRecs.sort((a,b) => (Number(a.originalArrivalTime) || 0) - (Number(b.originalArrivalTime) || 0));
+        const seenChains = new Map();
+        for (const recs of storeRecordsByName.values()) {
+          for (const r of recs) {
+            if (r && r.conversationId === targetRecord.conversationId && Object.keys(r.messageMap || {}).length > 20) {
+              const prev = seenChains.get(r.replyChainId);
+              if (!prev || Object.keys(r.messageMap || {}).length > Object.keys(prev.messageMap || {}).length) {
+                seenChains.set(r.replyChainId, r);
+              }
+            }
+          }
+        }
+        const convRecs = Array.from(seenChains.values())
+          .sort((a, b) => (Number(a.originalArrivalTime) || 0) - (Number(b.originalArrivalTime) || 0));
         const idx = convRecs.findIndex(r => r.replyChainId === targetRecord.replyChainId);
         if (idx !== -1) {
           const num = idx + 1;
@@ -1044,11 +1092,22 @@
         ? (earliestTs - chainStartTs <= 15 * 60 * 1000)
         : true;
 
-      cachedIdbRecord = targetRecord;
-      return { success: true, count: rows.length, rows: rows, targetRecord: targetRecord, isComplete: isComplete };
+      return {
+        success: true,
+        count: rows.length,
+        rows: rows,
+        targetRecord: targetRecord,
+        isComplete: isComplete,
+        overlap: maxOverlap,
+        storeName: targetStoreName
+      };
     } catch (err) {
       console.warn('[Teams Harvester] IndexedDB read error:', err);
       return null;
+    } finally {
+      if (db) {
+        try { db.close(); } catch (e) {}
+      }
     }
   }
 
@@ -1063,13 +1122,13 @@
       results = overrideRows;
       console.log(`✅ [Teams Harvester] Exporting ${results.length} comments provided from IndexedDB.`);
     } else {
-      // 1. Primary: Extract from IndexedDB (preserves full reply chain + authoritative reaction details)
+      // 1. Primary: Extract from IndexedDB (only when matched to active DOM mids)
       try {
         const idbData = await extractFromIndexedDB();
-        if (idbData && idbData.success && idbData.rows && idbData.rows.length > 0 && idbData.rows.length >= commentMap.size) {
+        if (idbData && idbData.success && idbData.overlap > 0 && idbData.rows && idbData.rows.length > 0 && idbData.rows.length >= commentMap.size) {
           results = idbData.rows;
           rec = rec || idbData.targetRecord;
-          console.log(`✅ [Teams Harvester] Primary source: Extracted ${results.length} comments from IndexedDB with full reactions.`);
+          console.log(`✅ [Teams Harvester] Primary source (${idbData.storeName}): Extracted ${results.length} comments from IndexedDB (overlap=${idbData.overlap}).`);
         }
       } catch (idbErr) {
         console.warn('[Teams Harvester] IndexedDB extraction failed or unavailable, falling back to DOM:', idbErr);
@@ -1152,14 +1211,16 @@
     tickCounter++;
 
     // Periodically check IndexedDB completeness & message count while scrolling
-    if (tickCounter % 4 === 0) {
+    if (tickCounter % 6 === 0) {
+      const gen = activeThreadGeneration;
       extractFromIndexedDB().then(res => {
-        if (!isHarvesting) return;
-        if (res && res.success && res.count) {
+        if (!isHarvesting || gen !== activeThreadGeneration) return;
+        if (res && res.success && res.overlap > 0 && res.count) {
           cachedIdbCount = res.count;
+          cachedIdbRecord = res.targetRecord;
           renderButton('harvesting', commentMap.size, cachedIdbCount);
           if (res.isComplete && res.rows && res.rows.length >= commentMap.size) {
-            console.log(`⚡ [Teams Harvester] IndexedDB synced completely (${res.rows.length} messages). Exporting CSV...`);
+            console.log(`⚡ [Teams Harvester] IndexedDB (${res.storeName}) synced completely (${res.rows.length} messages, overlap=${res.overlap}). Exporting CSV...`);
             isHarvesting = false;
             if (harvestInterval) {
               clearInterval(harvestInterval);
@@ -1257,6 +1318,7 @@
   async function startHarvest() {
     // Reset state before harvest to avoid cross-thread contamination
     resetHarvestState();
+    const harvestGen = activeThreadGeneration;
     isHarvesting = true;
     consecutiveStaleTicks = 0;
     lastCommentCount = 0;
@@ -1264,20 +1326,22 @@
     tickCounter = 0;
     renderButton('harvesting', 0, cachedIdbCount);
 
-    // 1. Instant check IndexedDB: primary high-speed extraction (< 300ms) when complete
+    // 1. Instant check IndexedDB: primary high-speed extraction (< 600ms) when matched & complete
     try {
       const idbData = await extractFromIndexedDB();
-      if (idbData && idbData.success && idbData.rows && idbData.rows.length > 0 && idbData.isComplete) {
+      if (!isHarvesting || harvestGen !== activeThreadGeneration) return;
+      if (idbData && idbData.success && idbData.overlap > 0 && idbData.rows && idbData.rows.length > 0 && idbData.isComplete) {
         cachedIdbCount = idbData.count;
         cachedIdbRecord = idbData.targetRecord;
-        console.log(`⚡ [Teams Harvester] Instant primary extraction from IndexedDB: ${idbData.rows.length} messages.`);
+        console.log(`⚡ [Teams Harvester] Instant primary extraction from IndexedDB (${idbData.storeName}): ${idbData.rows.length} messages (overlap=${idbData.overlap}).`);
         renderButton('harvesting', idbData.rows.length, idbData.rows.length);
         exportCSV(idbData.rows, idbData.targetRecord);
         isHarvesting = false;
         return;
       }
-      if (idbData && idbData.count) {
+      if (idbData && idbData.overlap > 0 && idbData.count) {
         cachedIdbCount = idbData.count;
+        cachedIdbRecord = idbData.targetRecord;
       }
     } catch (err) {
       console.warn('[Teams Harvester] Instant IndexedDB check encountered error, continuing with DOM fallback:', err);
@@ -1309,7 +1373,7 @@
 
   // --- 17. Expose Global Instance for Zero-Reload Hot-Swap ---
   window.__teamsCommentsHarvester = {
-    version: '1.5.0',
+    version: '1.5.1',
     destroy: () => {
       isHarvesting = false;
       if (harvestInterval) {
@@ -1328,6 +1392,7 @@
     stopAndExport: stopAndExport,
     resetHarvestState: resetHarvestState,
     extractFromIndexedDB: extractFromIndexedDB,
+    collectActiveDomMids: collectActiveDomMids,
     detectSessionFilename: detectSessionFilename,
     isTargetChannelView: isTargetChannelView,
     renderButton: renderButton,
@@ -1335,8 +1400,9 @@
   };
 
   scanCurrentDOM();
-  extractFromIndexedDB().then(res => {
-    if (res && res.success && res.count) cachedIdbCount = res.count;
-  }).catch(() => {});
-  console.log('%c🛡️ Teams Lecture Comments Harvester v1.5.0 ready (Non-Intrusive, Dynamic Progress Counter).', 'color: #5b5fc7; font-weight: bold;');
+  if (isTargetChannelView()) {
+    currentActiveThreadKey = getStableThreadKey();
+    refreshIdbCacheForCurrentThread(currentActiveThreadKey);
+  }
+  console.log('%c🛡️ Teams Lecture Comments Harvester v1.5.1 ready (Non-Intrusive, Dual-Store Strict Match).', 'color: #5b5fc7; font-weight: bold;');
 })();
